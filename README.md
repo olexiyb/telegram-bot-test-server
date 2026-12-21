@@ -299,8 +299,8 @@ page with a "Log in as ..." button per test user, and Cancel) and `POST /token`.
 
 ## Owner accounts (GramJS)
 
-Some apps also read a user's **own** Telegram account through GramJS (MTProto): their dialog list,
-folders and history. The owner client stands in for GramJS's `TelegramClient` for exactly the calls
+Some apps also use a user's **own** Telegram account through GramJS (MTProto): their dialog list,
+folders, history and plain-text sends. The owner client stands in for GramJS's `TelegramClient` for exactly the calls
 below, answering from owner state a test seeds on the server. It is **not** MTProto: there is no wire
 protocol, encryption, phone login or real session, and it never contacts Telegram. Never give it,
 or a test built on it, a real phone number, session string or API hash.
@@ -354,6 +354,7 @@ mapping) stays the app's real code. Production code needs no change.
 | `getDialogs({ folder, archived, limit, ignorePinned, offsetDate, offsetId, offsetPeer })` | GramJS `Dialog` shapes: `id`, `entity`, `inputEntity`, `name`/`title`, `date`, `message`, `pinned`, `folderId`/`archived`, `unreadCount`, `isUser`/`isGroup`/`isChannel`, and the raw `dialog` with `notifySettings.muteUntil`. The array has a `total`.             |
 | `getMessages(entity, { limit, offsetId, ids })`                                           | `Message` / `MessageService` shapes: `id`, `message`/`rawText`/`text`, `date`, `editDate`, `out`, `fromId`, `senderId`, `sender`, `peerId`, `chatId`, `chat`, `replyTo`/`replyToMsgId`, `media`, `action`. The array has a `total`.                                  |
 | `invoke(new ownerApi.messages.GetDialogFilters({}))`                                      | `messages.DialogFilters` with `DialogFilterDefault` and `DialogFilter`s (`title` as `TextWithEntities`, `emoticon`, flags, include/exclude/pinned `InputPeer`s) in their order. GramJS's own `Api.messages.GetDialogFilters` request works too.                      |
+| `invoke(new ownerApi.messages.SendMessage({ peer, message, randomId, noWebpage? }))` | Plain text to an existing owned dialog. Returns `Updates` containing exact `UpdateMessageID` and `UpdateNewMessage`/`UpdateNewChannelMessage`, and adds the outgoing message to owner history. GramJS's own raw request works too. |
 | `markAsRead()`, `sendMessage()`                                                           | Reserved: they reject with code `OWNER_CLIENT_NOT_MODELLED`.                                                                                                                                                                                                         |
 
 Anything else fails loudly and never answers a generic success: another client method (code
@@ -362,8 +363,62 @@ listed above (`filter`, `search`, `minId`, ...).
 
 Peer ids follow the Bot API's: a user's id, `-<id>` for a basic group, `-100<id>` for a supergroup or
 channel. Entities carry the raw id, as GramJS's do. Ids are plain numbers; GramJS uses big-integer
-objects, which give the same `String()` and `Number()`. The client accepts GramJS peer objects whose
-ids are big-integer objects or native `BigInt`.
+objects. Seeded peer/message IDs must fit JavaScript's safe integer range. The client accepts GramJS
+peer objects whose IDs are big-integer objects or native `BigInt`. Send `randomId` is different:
+it remains an exact signed-64-bit decimal string throughout HTTP transport and receipts, never a
+floating-point number.
+
+### Owner plain-text sends
+
+```js
+const peer = await client.getInputEntity(group);
+const request = new ownerApi.messages.SendMessage({
+  peer,
+  message: "Hello from the owner",
+  randomId: "9223372036854775807",
+  noWebpage: true,
+});
+const accepted = await client.invoke(request);
+const mapping = accepted.updates.find((update) => update.className === "UpdateMessageID");
+// mapping.randomId === "9223372036854775807"; mapping.id is the provider message ID.
+
+await server.failOwnerCall(owner.id, { method: "invoke", peerId: group, preset: "dropped" });
+// A different native ID can now apply once and lose its HTTP response. Replaying
+// that same request recovers the original mapping, without creating another message.
+```
+
+The modeled contract follows Telegram's [random-ID/updateMessageID semantics](https://core.telegram.org/api/updates#updatemessageid-updates):
+the same account, peer and native random ID deduplicate across client instances and reconnects.
+An accepted replay returns the original receipt and original message, even if the new request
+contains different text; the application must bind its own idempotency key to immutable text.
+An overlapping delayed attempt fails with `RANDOM_ID_DUPLICATE` (400). A pre-application error
+releases the reservation. Accepted mappings remain until the owner is deleted/reset or the test
+server stops; the fake is in-memory and does not model Telegram's durable storage or update recovery.
+
+New private/basic-group messages use an account-local increasing message ID; channels/supergroups
+have separate sequences. Seeded IDs are respected, including deleted IDs. Sends update outgoing
+history and dialog previews/order, but do not mark history read or increase the owner's unread
+count. No recipient delivery/read acknowledgement, cross-account fan-out or Bot API update is
+implied. Results are structural GramJS-shaped JSON objects, not generated TL class instances.
+
+`randomId` accepts canonical nonzero signed64 decimal strings, native `BigInt`, big-integer objects
+with exact decimal `toString()`, or safe integer numbers. Zero, noncanonical strings, overflow and
+unsafe numeric inputs fail with `OWNER_CLIENT_INVALID_ARGUMENT`. Rejecting zero is the fake's
+explicit-input policy; it prevents a caller accidentally relying on GramJS's generated-ID default.
+Text is limited by this fake to 4096 Unicode code points. Empty/invalid Unicode and oversized text
+produce `MESSAGE_EMPTY`/`MESSAGE_TOO_LONG`. No parsing, media, replies, scheduled sends, paid sends,
+draft mutation, entities or other send options are modeled; unsupported requested behavior fails
+closed. `noWebpage` is accepted, but previews are never generated by this plain-text model.
+
+Existing faults apply to raw sends using `method: "invoke"`; `peerId` matches the nested request
+peer. `permission_denied`, `flood_wait`, `reconnect_required` and custom RPC errors reject before
+application; `dropped` applies the message then closes the HTTP connection without a response.
+Authorization is checked again after injected latency. The owner call ledger records exact random
+IDs and outcomes but redacts message/text bodies, session strings and other secret fields.
+The high-level `client.sendMessage()` and `markAsRead()` remain explicitly unsupported.
+
+This subset supports deterministic application tests; it is not evidence of real MTProto transport,
+Telegram OTP/2FA, receipt redelivery through `updates.getDifference`, or production delivery.
 
 ### Order and paging
 

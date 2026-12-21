@@ -8,6 +8,7 @@
  * Every owner is separate: two owners may use the same peer and message ids,
  * and each has its own folders, unread counts, pins, filters, faults and calls.
  */
+import { ownerRandomId } from "./owner-send.js";
 
 // PeerNotifySettings.mute_until for "muted forever".
 const MUTE_FOREVER = 2_147_483_647;
@@ -15,7 +16,8 @@ const MUTE_FOREVER = 2_147_483_647;
 const CHANNEL_PEER_OFFSET = 1_000_000_000_000;
 const KINDS = new Set(["private", "bot", "group", "supergroup", "channel"]);
 const MAX_DELAY_MS = 30_000;
-const REDACTED_KEY = /session|token|hash|password|phone|secret|key/i;
+const REDACTED_KEY =
+  /session|token|hash|password|phone|secret|key|^(message|text)$/i;
 const FILTER_FLAGS = [
   "contacts",
   "nonContacts",
@@ -472,6 +474,114 @@ export function createOwnerModel({ log = () => {} } = {}) {
     throw notFound(ref);
   }
 
+  function prepareSend(owner, request) {
+    const allowed = new Set([
+      "className",
+      "classType",
+      "CONSTRUCTOR_ID",
+      "SUBCLASS_OF_ID",
+      "originalArgs",
+      "flags",
+      "peer",
+      "message",
+      "randomId",
+      "noWebpage",
+    ]);
+    for (const [key, value] of Object.entries(request)) {
+      if (!allowed.has(key) && value != null && value !== false)
+        throw notModelled(`messages.SendMessage option ${key}`);
+    }
+    if (request.noWebpage != null && typeof request.noWebpage !== "boolean")
+      throw notModelled("messages.SendMessage noWebpage value");
+    if (
+      typeof request.message !== "string" ||
+      request.message.length === 0 ||
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(
+        request.message,
+      )
+    ) {
+      throw new RpcFailure(
+        rpcError("MESSAGE_EMPTY", 400, "messages.SendMessage"),
+      );
+    }
+    if ([...request.message].length > 4096)
+      throw new RpcFailure(
+        rpcError("MESSAGE_TOO_LONG", 400, "messages.SendMessage"),
+      );
+    let randomId;
+    try {
+      randomId = ownerRandomId(request.randomId);
+    } catch (error) {
+      throw new RpcFailure({
+        name: error.name,
+        code: error.code,
+        message: error.message,
+      });
+    }
+    const peer = resolvePeer(owner, request.peer);
+    return {
+      peer,
+      randomId,
+      key: `${peer.id}:${randomId}`,
+      text: request.message,
+    };
+  }
+
+  function completeSend(owner, send) {
+    const previous = owner.sends.get(send.key);
+    if (previous.result) return previous.result;
+    const channel = ["supergroup", "channel"].includes(send.peer.kind);
+    // Telegram has one account-local sequence for private/basic-group messages
+    // and a separate sequence in each channel/supergroup. Seeded IDs stay valid.
+    const peers = channel
+      ? [send.peer]
+      : [...owner.peers.values()].filter(
+          (peer) => !["supergroup", "channel"].includes(peer.kind),
+        );
+    let lastId = 0;
+    for (const peer of peers)
+      for (const id of peer.messages.keys()) lastId = Math.max(lastId, id);
+    if (lastId >= 2_147_483_647)
+      throw notModelled("exhausted owner message ID sequence");
+    const id = lastId + 1;
+    const date = Math.floor(Date.now() / 1000);
+    const stored = {
+      id,
+      date,
+      fromId: send.peer.kind === "channel" ? null : owner.id,
+      out: true,
+      text: send.text,
+      action: null,
+      replyTo: null,
+      media: null,
+      editDate: null,
+      deleted: false,
+    };
+    send.peer.messages.set(id, stored);
+    const pts = channel ? ++send.peer.pts : ++owner.pts;
+    const result = {
+      className: "Updates",
+      updates: [
+        { className: "UpdateMessageID", id, randomId: send.randomId },
+        {
+          className: channel ? "UpdateNewChannelMessage" : "UpdateNewMessage",
+          message: messageView(owner, send.peer, stored),
+          pts,
+          ptsCount: 1,
+        },
+      ],
+      users: [
+        userEntity(owner, owner.user),
+        ...(send.peer.id > 0 ? [peerEntity(owner, send.peer)] : []),
+      ],
+      chats: send.peer.id < 0 ? [peerEntity(owner, send.peer)] : [],
+      date,
+      seq: ++owner.seq,
+    };
+    owner.sends.set(send.key, { result });
+    return result;
+  }
+
   // ── The owner-client calls ─────────────────────────────────────────────
   const handlers = {
     connect: () => true,
@@ -599,7 +709,8 @@ export function createOwnerModel({ log = () => {} } = {}) {
   };
 
   function takeFault(owner, method, args) {
-    const target = args.peer ?? args.entity ?? args.offsetPeer ?? null;
+    const target =
+      args.peer ?? args.entity ?? args.offsetPeer ?? args.request?.peer ?? null;
     const peerId = target == null ? null : markedFromRef(owner, target);
     const index = owner.faults.findIndex(
       (fault) =>
@@ -688,21 +799,16 @@ export function createOwnerModel({ log = () => {} } = {}) {
       return { status: 200, body: { error: failure.error } };
     }
     const fault = takeFault(owner, method, args);
-    if (fault?.delayMs) {
-      await new Promise((resolve) => setTimeout(resolve, fault.delayMs));
-    }
-    const injected = fault ? faultError(fault, method, args) : null;
-    if (injected) {
-      finish("error", { error_message: injected.errorMessage });
-      return { status: 200, body: { error: injected } };
-    }
+    let send = null;
+    let reserved = false;
     try {
       const needsAuthorization = ![
         "connect",
         "disconnect",
         "isUserAuthorized",
       ].includes(method);
-      if (needsAuthorization && !owner.authorized) {
+      function authorize() {
+        if (!needsAuthorization || owner.authorized) return;
         throw new RpcFailure(
           rpcError(
             "AUTH_KEY_UNREGISTERED",
@@ -711,7 +817,31 @@ export function createOwnerModel({ log = () => {} } = {}) {
           ),
         );
       }
-      let result = handlers[method](owner, args);
+      authorize();
+      if (
+        method === "invoke" &&
+        args.request?.className === "messages.SendMessage"
+      ) {
+        send = prepareSend(owner, args.request);
+        const previous = owner.sends.get(send.key);
+        if (previous && !previous.result)
+          throw new RpcFailure(
+            rpcError("RANDOM_ID_DUPLICATE", 400, "messages.SendMessage"),
+          );
+        if (!previous) {
+          owner.sends.set(send.key, {});
+          reserved = true;
+        }
+      }
+      if (fault?.delayMs)
+        await new Promise((resolve) => setTimeout(resolve, fault.delayMs));
+      const injected = fault ? faultError(fault, method, args) : null;
+      if (injected) throw new RpcFailure(injected);
+      // A revocation during a delayed call must still prevent its mutation.
+      authorize();
+      let result = send
+        ? completeSend(owner, send)
+        : handlers[method](owner, args);
       if (fault?.preset === "dropped") {
         finish("dropped");
         return { drop: true };
@@ -729,6 +859,11 @@ export function createOwnerModel({ log = () => {} } = {}) {
         error_message: error.error.errorMessage ?? error.error.message,
       });
       return { status: 200, body: { error: error.error } };
+    } finally {
+      // Rejections never consume a random ID; accepted/dropped calls retain
+      // their receipt for later replay throughout this owner's model lifetime.
+      if (reserved && !owner.sends.get(send.key)?.result)
+        owner.sends.delete(send.key);
     }
   }
 
@@ -756,6 +891,9 @@ export function createOwnerModel({ log = () => {} } = {}) {
       filterOrder: [0],
       faults: [],
       calls: [],
+      sends: new Map(),
+      pts: 0,
+      seq: 0,
       nextRawId: 10_000,
     });
     return { id };
@@ -832,6 +970,7 @@ export function createOwnerModel({ log = () => {} } = {}) {
           ? Math.floor(Date.now() / 1000)
           : whole(body.date, "date"),
       messages: new Map(),
+      pts: 0,
     };
     applyDialogState(peer, body);
     owner.peers.set(id, peer);

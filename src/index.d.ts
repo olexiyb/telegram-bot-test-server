@@ -461,8 +461,8 @@ export interface TelegramBotTestServer {
 
 // ── Owner accounts ─────────────────────────────────────────────────────────
 // A user's own account as a GramJS TelegramClient reads it (see the README,
-// "Owner accounts"). Ids are plain numbers; GramJS uses big-integer objects,
-// which give the same String() and Number().
+// "Owner accounts"). Seeded peer/message IDs are safe plain numbers. Native
+// send random IDs are exact decimal strings and are never converted to Number.
 
 export type OwnerDialogKind =
   "private" | "bot" | "group" | "supergroup" | "channel";
@@ -576,12 +576,40 @@ export interface OwnerFault {
 export interface OwnerCall {
   owner_id: number;
   method: string;
-  /** The call's arguments, with session, token and hash fields redacted. */
+  /** Arguments with session/token/hash fields and message/text bodies redacted. */
   args: Record<string, unknown>;
   at: string;
   outcome: "ok" | "error" | "dropped" | "malformed";
   error_message?: string;
   duration_ms?: number;
+}
+
+export type OwnerRandomId = string | bigint | number | { toString(): string };
+
+export interface OwnerSendMessageRequest {
+  className: "messages.SendMessage";
+  peer: unknown;
+  message: string;
+  /** Exact nonzero signed64; numeric inputs must also be safe JS integers. */
+  randomId: OwnerRandomId;
+  noWebpage?: boolean;
+}
+
+export interface OwnerSendUpdates {
+  className: "Updates";
+  updates: [
+    { className: "UpdateMessageID"; id: number; randomId: string },
+    {
+      className: "UpdateNewMessage" | "UpdateNewChannelMessage";
+      message: Record<string, any>;
+      pts: number;
+      ptsCount: 1;
+    },
+  ];
+  users: Array<Record<string, any>>;
+  chats: Array<Record<string, any>>;
+  date: number;
+  seq: number;
 }
 
 /** The GramJS TelegramClient subset the owner client answers. */
@@ -607,7 +635,9 @@ export interface OwnerClient {
     entity: unknown,
     options?: { limit?: number; offsetId?: number; ids?: number | number[] },
   ): Promise<Array<Record<string, any> | undefined> & { total: number }>;
-  /** Only ownerApi.messages.GetDialogFilters (or GramJS's own request of that name). */
+  /** Raw plain text only; account/peer/randomId replay returns its original Updates. */
+  invoke(request: OwnerSendMessageRequest): Promise<OwnerSendUpdates>;
+  /** GetDialogFilters or plain-text SendMessage; GramJS request objects also work. */
   invoke(request: { className: string }): Promise<Record<string, any>>;
   /** Reserved: rejects with code "OWNER_CLIENT_NOT_MODELLED". */
   markAsRead(...args: unknown[]): Promise<never>;
@@ -628,6 +658,7 @@ export declare function createOwnerClient(options: {
 /** Request classes for OwnerClient.invoke(). */
 export declare const ownerApi: {
   messages: {
+    SendMessage: new (args: Omit<OwnerSendMessageRequest, "className">) => OwnerSendMessageRequest;
     GetDialogFilters: new (args?: Record<string, unknown>) => {
       className: "messages.GetDialogFilters";
     };

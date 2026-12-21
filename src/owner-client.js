@@ -5,10 +5,17 @@
  * telegram-bot-test-server over HTTP, which answers from the owner state a test
  * seeded. Anything it does not model fails; nothing answers a generic success.
  */
+import { ownerRandomId } from "./owner-send.js";
 
 /** Request classes for `client.invoke()`, in GramJS's shape (`className`). */
 export const ownerApi = Object.freeze({
   messages: Object.freeze({
+    SendMessage: class SendMessage {
+      constructor(args) {
+        Object.assign(this, args);
+        this.className = "messages.SendMessage";
+      }
+    },
     GetDialogFilters: class GetDialogFilters {
       constructor(args = {}) {
         Object.assign(this, args);
@@ -98,7 +105,7 @@ export function createOwnerClient({ origin, userId, session } = {}) {
     // Serialized before sending: an argument that cannot be sent is the
     // caller's error, not a lost connection.
     const payload = JSON.stringify(args, (_key, value) =>
-      typeof value === "bigint" ? Number(value) : value,
+      typeof value === "bigint" ? String(value) : value,
     );
     let response;
     try {
@@ -186,7 +193,15 @@ export function createOwnerClient({ origin, userId, session } = {}) {
     },
     async invoke(request) {
       requireConnected();
-      return call("invoke", { request: { ...request } });
+      const args = { ...request };
+      if (request.className === "messages.SendMessage") {
+        args.peer = peerRef(request.peer);
+        args.randomId = ownerRandomId(request.randomId);
+        // GramJS repeats constructor arguments in this internal field. It is
+        // not a Telegram request parameter and may contain big-integer objects.
+        delete args.originalArgs;
+      }
+      return call("invoke", { request: args });
     },
     // Reserved: named here so a caller gets a clear answer, not "is not a function".
     async markAsRead() {
