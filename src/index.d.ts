@@ -22,7 +22,7 @@ export interface TelegramBotTestServerOptions {
   /**
    * `{ now }`: a manual clock starting at this Unix time in milliseconds,
    * moved only by advanceTime. `{ offset }`: a running clock, real time plus
-   * this many milliseconds; advanceTime adds to the offset and time keeps
+   * this many milliseconds (negative starts in the past); advanceTime adds to the offset and time keeps
    * moving between jumps. Omit for real time.
    */
   clock?: { now: number } | { offset: number };

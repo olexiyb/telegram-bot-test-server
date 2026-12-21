@@ -1073,7 +1073,8 @@ A manual clock stands still between advances. Messages posted a minute apart in 
 same date, and anything that counts by dates, such as a rate window, sees no time pass.
 
 A running clock keeps moving instead. With `clock: { offset: milliseconds }`, the server's time is
-real time plus the offset; `{ offset: 0 }` starts on real time. `advanceTime(ms)` adds `ms` to the
+real time plus the signed offset; `{ offset: 0 }` starts on real time and
+`{ offset: -31 * 24 * 60 * 60 * 1000 }` starts 31 days in the past. `advanceTime(ms)` adds non-negative `ms` to the
 offset, so time jumps forward, and it keeps moving between jumps. `getClock()` then returns `{ mode:
 "running", now, offset, scheduled }`:
 

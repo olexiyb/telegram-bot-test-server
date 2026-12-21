@@ -909,8 +909,38 @@ it("keeps a running clock on real time plus the offset advanceTime adds, and dat
     startTestServer({ botToken: TOKEN, clock: { now: 0, offset: 0 } }),
   ).rejects.toThrow("clock takes now or offset, not both");
   await expect(
-    startTestServer({ botToken: TOKEN, clock: { offset: -1 } }),
-  ).rejects.toThrow("clock.offset must be non-negative milliseconds");
+    startTestServer({ botToken: TOKEN, clock: { offset: NaN } }),
+  ).rejects.toThrow("clock.offset must be safe integer milliseconds");
+});
+
+it("starts a running clock 31 days ago, dates joins and messages, then advances to present through HTTP", async () => {
+  const age = 31 * 24 * 60 * 60 * 1000;
+  const before = Date.now();
+  const { fake, api, user } = await setup({ clock: { offset: -age } });
+  await runningNow(fake, -age);
+  const messageId = await fake.post(CHAT, user, "older normal message");
+  const older = (await fake.getMessage(CHAT, messageId)).message;
+  const updates = (await api("getUpdates")).result;
+  const joined = updates.find((update) =>
+    update.message?.new_chat_members?.some((member) => member.id === user),
+  ).message;
+  for (const message of [joined, older]) {
+    expect(message.date).toBeGreaterThanOrEqual(Math.floor((before - age) / 1000));
+    expect(message.date).toBeLessThanOrEqual(Math.floor((Date.now() - age) / 1000));
+  }
+  const advanced = await fetch(`${fake.origin}/_fake/clock`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ms: age }),
+  });
+  expect(advanced.status).toBe(200);
+  await runningNow(fake, 0);
+  const recentId = await fake.post(CHAT, user, "recent normal message");
+  const recent = (await fake.getMessage(CHAT, recentId)).message;
+  expect(recent.date - older.date).toBeGreaterThanOrEqual(age / 1000);
+  await expect(fake.advanceTime(-1)).rejects.toThrow(
+    "advanceTime requires non-negative safe milliseconds",
+  );
 });
 
 it("ends a restriction on a running clock when advanceTime jumps past it, or when real time reaches it", async () => {

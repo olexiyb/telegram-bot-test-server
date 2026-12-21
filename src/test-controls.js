@@ -20,8 +20,8 @@ export function createClock(options) {
       "clock.now must be a non-negative millisecond timestamp",
     );
   let offset = mode === "running" ? options.offset : 0;
-  if (!Number.isSafeInteger(offset) || offset < 0)
-    throw new TypeError("clock.offset must be non-negative milliseconds");
+  if (!Number.isSafeInteger(offset))
+    throw new TypeError("clock.offset must be safe integer milliseconds");
   const tasks = new Set();
   let sequence = 0;
   let advances = 0;
